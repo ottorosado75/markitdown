@@ -1,0 +1,84 @@
+name: Deploy to Dreamhost
+
+# Manual by default: publishing to live sites should be a deliberate act.
+# To deploy automatically on every push to main, uncomment the `push` trigger.
+on:
+  workflow_dispatch:
+    inputs:
+      src:
+        description: "Directory holding the built files"
+        required: false
+        default: "site-src"
+      only:
+        description: "Deploy a single file (blank = everything in sites.conf)"
+        required: false
+        default: ""
+      dry_run:
+        description: "Show the plan without connecting"
+        type: boolean
+        required: false
+        default: false
+  # push:
+  #   branches: [main]
+  #   paths: ["site-src/**", "deploy/**"]
+
+concurrency:
+  # Never let two deploys race for the same remote files.
+  group: deploy-dreamhost
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load SSH key
+        env:
+          SSH_KEY: ${{ secrets.DREAMHOST_SSH_KEY }}
+        run: |
+          test -n "$SSH_KEY" || { echo "::error::DREAMHOST_SSH_KEY secret is not set"; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+      - name: Pin the server host key
+        env:
+          HOST: ${{ secrets.DREAMHOST_HOST }}
+          PINNED: ${{ secrets.DREAMHOST_KNOWN_HOSTS }}
+        run: |
+          if [ -n "$PINNED" ]; then
+            # Preferred: the key you captured once and stored as a secret, so a
+            # swapped host key fails the deploy instead of being trusted blindly.
+            printf '%s\n' "$PINNED" > ~/.ssh/known_hosts
+          else
+            echo "::warning::DREAMHOST_KNOWN_HOSTS not set; trusting the key seen now (TOFU)"
+            ssh-keyscan "$HOST" > ~/.ssh/known_hosts 2>/dev/null
+          fi
+          chmod 600 ~/.ssh/known_hosts
+          test -s ~/.ssh/known_hosts || { echo "::error::no host key for $HOST"; exit 1; }
+
+      - name: Deploy
+        env:
+          DREAMHOST_HOST: ${{ secrets.DREAMHOST_HOST }}
+          DREAMHOST_USER: ${{ secrets.DREAMHOST_USER }}
+        run: |
+          args=(--src "${{ inputs.src || 'site-src' }}"
+                --key ~/.ssh/deploy_key
+                --known-hosts ~/.ssh/known_hosts)
+          [ -n "${{ inputs.only }}" ] && args+=(--only "${{ inputs.only }}")
+          [ "${{ inputs.dry_run }}" = "true" ] && args+=(--dry-run)
+          ./deploy/deploy.sh "${args[@]}"
+
+      - name: Check the sites answer
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          fail=0
+          for url in https://smartpicks.ascendai.us/ \
+                     https://horoscope.ascendai.us/ \
+                     https://horoscopo.ascendai.us/; do
+            code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$url" || echo 000)"
+            printf '%s -> %s\n' "$url" "$code"
+            case "$code" in 2*|3*) ;; *) fail=1 ;; esac
+          done
+          [ "$fail" -eq 0 ] || { echo "::error::a site did not return OK after deploy"; exit 1; }
